@@ -13,7 +13,7 @@ index 70568cb..f2c6a01 100644
      # xa2_* feed an AudioWorklet (apu_xaudio2.c, web/ in the game project)
      target_link_libraries(xbox_apu PRIVATE platform m)
 diff --git a/src/apu/apu_core.c b/src/apu/apu_core.c
-index 9760f17..c8ebea0 100644
+index 9760f17..0e26278 100644
 --- a/src/apu/apu_core.c
 +++ b/src/apu/apu_core.c
 @@ -25,6 +25,9 @@
@@ -73,7 +73,34 @@ index 9760f17..c8ebea0 100644
          peak = vp_peak = bufs = vp_bufs = 0;
      }
  }
-@@ -688,6 +701,18 @@ static void *mcpx_apu_frame_thread(void *arg)
+@@ -605,8 +618,13 @@ static void throttle(MCPXAPUState *d)
+      * and the voice processor ran at ~85% of real time -- audible as gaps
+      * once its output reached the speakers. Catching up instead keeps the
+      * average at 48 kHz; the output queue absorbs the bursts. */
++    /* Also when the schedule is far AHEAD of the clock: the wait below would
++     * last that long. No legitimate path gets more than a few frames ahead;
++     * a clock that jumps back (the 2.56 h overflow, qemu_qpc_scale in
++     * qemu_shim.h) put it there and silenced the APU for good. */
+     if (d->next_frame_time_us == 0 ||
+-        now_us - d->next_frame_time_us > 12 * EP_FRAME_US) {
++        now_us - d->next_frame_time_us > 12 * EP_FRAME_US ||
++        d->next_frame_time_us - now_us > 100000) {
+         d->next_frame_time_us = now_us;
+     }
+ #if defined(_WIN32)
+@@ -628,6 +646,11 @@ static void throttle(MCPXAPUState *d)
+     while (!d->pause_requested) {
+         now_us = qemu_clock_get_us(QEMU_CLOCK_REALTIME);
+         int64_t remaining_ms = (d->next_frame_time_us - now_us) / 1000;
++        if (remaining_ms > 100) {
++            /* never wait out a schedule a clock jump put far ahead */
++            d->next_frame_time_us = now_us;
++            break;
++        }
+         if (remaining_ms > 0) {
+             qemu_cond_timedwait(&d->cond, &d->lock, (int)remaining_ms);
+         } else {
+@@ -688,6 +711,18 @@ static void *mcpx_apu_frame_thread(void *arg)
       * the output queue's cushion is used up, and the game's own threads
       * keep every core busy. */
      SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_HIGHEST);
@@ -92,7 +119,7 @@ index 9760f17..c8ebea0 100644
  #endif
      qemu_mutex_lock(&d->lock);
  
-@@ -695,7 +720,15 @@ static void *mcpx_apu_frame_thread(void *arg)
+@@ -695,7 +730,15 @@ static void *mcpx_apu_frame_thread(void *arg)
          if (d->pause_requested && !g_test_tone.active && !g_mixer_active_count) {
              d->is_idle = true;
              qemu_cond_signal(&d->idle_cond);
@@ -109,7 +136,7 @@ index 9760f17..c8ebea0 100644
              d->is_idle = false;
              continue;
          }
-@@ -758,8 +791,22 @@ static void *mcpx_apu_frame_thread(void *arg)
+@@ -758,8 +801,22 @@ static void *mcpx_apu_frame_thread(void *arg)
              extern volatile long g_apu_lock_waiters;
              int64_t until = qemu_clock_get_us(QEMU_CLOCK_REALTIME) + 2000;
              while (qatomic_read(&g_apu_lock_waiters) > 0
@@ -133,6 +160,19 @@ index 9760f17..c8ebea0 100644
          }
          qemu_mutex_lock(&d->lock);
      }
+diff --git a/src/apu/apu_shim.h b/src/apu/apu_shim.h
+index 89e4e10..ae2494f 100644
+--- a/src/apu/apu_shim.h
++++ b/src/apu/apu_shim.h
+@@ -48,7 +48,7 @@ static inline int64_t qemu_clock_get_us(int type) {
+     LARGE_INTEGER freq, count;
+     QueryPerformanceFrequency(&freq);
+     QueryPerformanceCounter(&count);
+-    return (int64_t)(count.QuadPart * 1000000LL / freq.QuadPart);
++    return qemu_qpc_scale(count.QuadPart, freq.QuadPart, 1000000LL);   /* qemu_shim.h: no overflow */
+ }
+ #endif
+ 
 diff --git a/src/apu/apu_vp.c b/src/apu/apu_vp.c
 index d03ef75..5825a03 100644
 --- a/src/apu/apu_vp.c
@@ -424,10 +464,10 @@ index d03ef75..5825a03 100644
      /* VP monitor output */
      if (d->monitor.point == MCPX_APU_DEBUG_MON_VP) {
 diff --git a/src/apu/apu_xaudio2.c b/src/apu/apu_xaudio2.c
-index e7e3053..c2cdf8c 100644
+index e7e3053..53aa3b4 100644
 --- a/src/apu/apu_xaudio2.c
 +++ b/src/apu/apu_xaudio2.c
-@@ -421,6 +421,247 @@ int xa2_get_buffer_size(void)
+@@ -421,6 +421,287 @@ int xa2_get_buffer_size(void)
      return XA2_BUF_SAMPLES;
  }
  
@@ -505,14 +545,54 @@ index e7e3053..c2cdf8c 100644
 +    armDCacheFlush(b->buffer, b->data_size);
 +}
 +
++/* The device queue, checked when no buffer has come back for 500 ms (one
++ * comes back every 21 ms while it plays). Nothing else noticed a device that
++ * stopped: audoutWaitPlayFinish just times out, the ring fills, the APU's
++ * submits are dropped, and the rest of the session is silent. A stopped
++ * device is started again; a buffer the device no longer holds (a release
++ * whose event was missed) is filled and queued again. (From NBASV2NX.) */
++static void nx_watchdog(void)
++{
++    AudioOutState st = AudioOutState_Started;
++    int i, requeued = 0, restarted = 0;
++    static int said;
++    if (R_SUCCEEDED(audoutGetAudioOutState(&st)) && st != AudioOutState_Started)
++        restarted = R_SUCCEEDED(audoutStartAudioOut());
++    for (i = 0; i < XA2_NX_BUFS; i++) {
++        bool held = true;
++        if (R_SUCCEEDED(audoutContainsAudioOutBuffer(&g_nx_buf[i], &held)) && !held) {
++            nx_fill(&g_nx_buf[i]);
++            audoutAppendAudioOutBuffer(&g_nx_buf[i]);
++            requeued++;
++        }
++    }
++    if ((restarted || requeued) && said++ < 20)
++        fprintf(stderr, "[XA2] audout stalled 500 ms: %s, %d of %d buffers queued again\n",
++                restarted ? "device was stopped, started again" : "device running",
++                requeued, XA2_NX_BUFS);
++}
++
 +static void nx_thread(void *arg)
 +{
++    u64 last = armGetSystemTick();
 +    (void)arg;
 +    while (!g_nx_stop) {
 +        AudioOutBuffer *rel = NULL;
 +        u32 n = 0;
-+        if (R_FAILED(audoutWaitPlayFinish(&rel, &n, 100000000ull)) || !rel || !n)
-+            continue;
++        /* A timed-out wait still asks for released buffers: the event is
++         * one signal for any number of releases. */
++        if (R_FAILED(audoutWaitPlayFinish(&rel, &n, 100000000ull)) || !rel || !n) {
++            rel = NULL;
++            n = 0;
++            if (R_FAILED(audoutGetReleasedAudioOutBuffer(&rel, &n)) || !rel || !n) {
++                if (armTicksToNs(armGetSystemTick() - last) >= 500000000ull) {
++                    nx_watchdog();
++                    last = armGetSystemTick();
++                }
++                continue;
++            }
++        }
++        last = armGetSystemTick();
 +        do {
 +            nx_fill(rel);
 +            audoutAppendAudioOutBuffer(rel);
@@ -5323,6 +5403,35 @@ index f826168..af1a517 100644
 +
  int xbox_Nv2aMirrorFence(uint32_t device_ptr_va,
                           uint32_t put_off, uint32_t get_ptr_off);
+ 
+diff --git a/src/nv2a/qemu_shim.h b/src/nv2a/qemu_shim.h
+index 0f73753..ad5ab56 100644
+--- a/src/nv2a/qemu_shim.h
++++ b/src/nv2a/qemu_shim.h
+@@ -370,12 +370,23 @@ static inline void bql_unlock(void) {}
+ #define qemu_mutex_unlock_iothread() bql_unlock()
+ 
+ /* Timer */
++/* count ticks of freq per second in `unit`s, without overflow: count * unit
++ * overflowed 64 bits once the counter passed 9.2e18 / unit. On the Switch the
++ * counter is nanoseconds since the console powered on (win32_compat.c QPC),
++ * so qemu_clock_get_ns wrapped every 9.2 s and qemu_clock_get_us (apu_shim.h)
++ * after 2.56 hours of console uptime -- sleep included, not play time. At
++ * that moment the APU frame thread's throttle waited for a deadline far
++ * ahead and the game's sound never came back (fix from NBASV2NX,
++ * 2026-11-30; SSX3NX report: silent after ~45 min, or after a sleep). */
++static inline int64_t qemu_qpc_scale(int64_t count, int64_t freq, int64_t unit) {
++    return (count / freq) * unit + (count % freq) * unit / freq;
++}
+ static inline int64_t qemu_clock_get_ns(int type) {
+     (void)type;
+     LARGE_INTEGER freq, count;
+     QueryPerformanceFrequency(&freq);
+     QueryPerformanceCounter(&count);
+-    return (int64_t)(count.QuadPart * 1000000000LL / freq.QuadPart);
++    return qemu_qpc_scale(count.QuadPart, freq.QuadPart, 1000000000LL);
+ }
+ #define QEMU_CLOCK_VIRTUAL 0
  
 diff --git a/src/platform/win32_compat.c b/src/platform/win32_compat.c
 index 77c6520..e09703c 100644
