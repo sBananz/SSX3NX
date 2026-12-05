@@ -849,7 +849,7 @@ index 281b4d2..48c1ae6 100644
  {
      /* Linear formats (0x10-0x41 range excludes the non-LIN 0x19-0x3C range) */
 diff --git a/src/input/xinput_device.c b/src/input/xinput_device.c
-index ae120d6..e8bab35 100644
+index ae120d6..6766ab2 100644
 --- a/src/input/xinput_device.c
 +++ b/src/input/xinput_device.c
 @@ -471,6 +471,9 @@ static int SDL_GameControllerRumble(SDL_GameController *c, uint16_t lo, uint16_t
@@ -862,7 +862,7 @@ index ae120d6..e8bab35 100644
  
  static SDL_GameController *g_pads[XBOX_MAX_CONTROLLERS];
  static BOOL  g_controller_connected[XBOX_MAX_CONTROLLERS];
-@@ -536,6 +539,91 @@ static int host_pads_off(void)
+@@ -536,6 +539,160 @@ static int host_pads_off(void)
      return off;
  }
  
@@ -949,12 +949,81 @@ index ae120d6..e8bab35 100644
 +        chord = 0;
 +    }
 +}
++/* Rumble through libnx, not SDL. SDL's Switch driver (devkitPro SDL2) only
++ * sets up vibration for players 2-8 at init, with the style the controller
++ * had at that moment and a single device; player 1's handle is filled in
++ * only after SDL's own controller applet, which nothing here runs (we show
++ * our own, controller_setup), so player 1 never vibrated, and a controller
++ * connected or changed after boot got a stale handle. Here every player's
++ * handles are set up from the style it has now, re-done when it changes,
++ * and port 0 drives both player 1 and the handheld controls (what SDL
++ * reads for it). The Lite's built-in controls have no rumble motor.
++ * Xbox left motor (the big, low one) -> low band; right motor -> high band. */
++typedef struct {
++    u32 style;                          /* style tag the handles are for, 0 none */
++    int count;
++    HidVibrationDeviceHandle h[2];
++} NpadRumble;
++static NpadRumble s_rumble[9];          /* No1..No8, then Handheld */
++static Uint32 s_rumble_at[XBOX_MAX_CONTROLLERS];
++static int s_rumble_on[XBOX_MAX_CONTROLLERS];
++
++static void npad_vibrate(HidNpadIdType id, float lo, float hi)
++{
++    static const u32 tags[5] = { HidNpadStyleTag_NpadFullKey, HidNpadStyleTag_NpadHandheld,
++                                 HidNpadStyleTag_NpadJoyDual, HidNpadStyleTag_NpadJoyLeft,
++                                 HidNpadStyleTag_NpadJoyRight };
++    NpadRumble *r = &s_rumble[id == HidNpadIdType_Handheld ? 8 : (int)id];
++    u32 set = hidGetNpadStyleSet(id), tag = 0;
++    HidVibrationValue v[2];
++    int k;
++    for (k = 0; k < 5 && !tag; k++)
++        if (set & tags[k])
++            tag = tags[k];
++    if (!tag)
++        return;                         /* nothing there (or no rumble: GameCube...) */
++    if (r->style != tag) {
++        int n = (tag == HidNpadStyleTag_NpadJoyLeft || tag == HidNpadStyleTag_NpadJoyRight) ? 1 : 2;
++        Result rc = hidInitializeVibrationDevices(r->h, n, id, (HidNpadStyleTag)tag);
++        r->style = R_SUCCEEDED(rc) ? tag : 0;
++        r->count = n;
++        fprintf(stderr, "[PAD] rumble: npad %d style 0x%x, %d motor(s)%s\n",
++                (int)id, (unsigned)tag, n, R_SUCCEEDED(rc) ? "" : " -- could not be set up");
++        if (!r->style)
++            return;
++    }
++    for (k = 0; k < r->count; k++) {
++        v[k].amp_low = lo;
++        v[k].freq_low = 160.0f;
++        v[k].amp_high = hi;
++        v[k].freq_high = 320.0f;
++    }
++    hidSendVibrationValues(r->h, v, r->count);
++}
++
++static void port_vibrate(DWORD port, WORD left, WORD right)
++{
++    float lo = (float)left / 65535.0f, hi = (float)right / 65535.0f;
++    npad_vibrate((HidNpadIdType)(HidNpadIdType_No1 + port), lo, hi);
++    if (port == 0)
++        npad_vibrate(HidNpadIdType_Handheld, lo, hi);
++    s_rumble_on[port] = left || right;
++    s_rumble_at[port] = SDL_GetTicks();
++}
++
++/* SDL stopped the motors 1 s after the last call; keep that: the game sets
++ * vibration continuously while it wants it. */
++static void rumble_timeout(DWORD port)
++{
++    if (s_rumble_on[port] && SDL_GetTicks() - s_rumble_at[port] > 1000u)
++        port_vibrate(port, 0, 0);
++}
 +#endif /* __SWITCH__ */
 +
  /* Open attached game controllers into free slots (up to
   * XBOX_MAX_CONTROLLERS); a pad that went away frees its slot. */
  static void open_controllers(void)
-@@ -574,6 +662,10 @@ void xbox_InputInit(void)
+@@ -574,6 +731,10 @@ void xbox_InputInit(void)
  {
      if (host_pads_off())
          return;
@@ -965,13 +1034,14 @@ index ae120d6..e8bab35 100644
      if (!SDL_WasInit(SDL_INIT_GAMECONTROLLER))
          SDL_InitSubSystem(SDL_INIT_GAMECONTROLLER);
      open_controllers();
-@@ -626,6 +718,14 @@ DWORD xbox_InputGetState(DWORD dwPort, XBOX_INPUT_STATE *pState)
+@@ -626,6 +787,15 @@ DWORD xbox_InputGetState(DWORD dwPort, XBOX_INPUT_STATE *pState)
              c = g_pads[dwPort];
          }
      }
 +#if defined(__SWITCH__)
 +    if (dwPort == 0)
 +        npad_log();
++    rumble_timeout(dwPort);
 +    if (c && !npad_connected(dwPort))
 +        c = NULL;
 +    if (!c)
@@ -980,7 +1050,7 @@ index ae120d6..e8bab35 100644
      if (!c || !SDL_GameControllerGetAttached(c)) {
          g_controller_connected[dwPort] = FALSE;
          if (dwPort == 0 && keyboard_enabled()) {
-@@ -655,14 +755,31 @@ DWORD xbox_InputGetState(DWORD dwPort, XBOX_INPUT_STATE *pState)
+@@ -655,14 +825,31 @@ DWORD xbox_InputGetState(DWORD dwPort, XBOX_INPUT_STATE *pState)
      if (SDL_GameControllerGetButton(c, SDL_CONTROLLER_BUTTON_RIGHTSTICK)) btn |= XBOX_GAMEPAD_RIGHT_THUMB;
      pState->Gamepad.wButtons = btn;
  
@@ -1020,7 +1090,7 @@ index ae120d6..e8bab35 100644
      pState->Gamepad.bAnalogButtons[XBOX_BUTTON_BLACK] =
          SDL_GameControllerGetButton(c, SDL_CONTROLLER_BUTTON_LEFTSHOULDER) ? 255 : 0;
      pState->Gamepad.bAnalogButtons[XBOX_BUTTON_WHITE] =
-@@ -685,6 +802,9 @@ DWORD xbox_InputGetState(DWORD dwPort, XBOX_INPUT_STATE *pState)
+@@ -685,6 +872,9 @@ DWORD xbox_InputGetState(DWORD dwPort, XBOX_INPUT_STATE *pState)
  
      if (dwPort == 0 && keyboard_enabled())
          keyboard_merge(pState);
@@ -1030,7 +1100,20 @@ index ae120d6..e8bab35 100644
      return ERROR_SUCCESS;
  }
  
-@@ -716,6 +836,10 @@ DWORD xbox_InputGetCapabilities(DWORD dwPort, DWORD dwFlags, XBOX_INPUT_CAPABILI
+@@ -695,6 +885,12 @@ DWORD xbox_InputSetState(DWORD dwPort, const XBOX_VIBRATION *pVibration)
+ 
+     SDL_GameController *c = g_pads[dwPort];
+     if (!c) return ERROR_DEVICE_NOT_CONNECTED;
++#if defined(__SWITCH__)
++    if (!npad_connected(dwPort))
++        return ERROR_DEVICE_NOT_CONNECTED;
++    port_vibrate(dwPort, pVibration->wLeftMotorSpeed, pVibration->wRightMotorSpeed);
++    return ERROR_SUCCESS;
++#endif
+ 
+     /* SDL rumble needs a duration; refresh for ~1s on each call (the game
+      * polls vibration continuously). */
+@@ -716,6 +912,10 @@ DWORD xbox_InputGetCapabilities(DWORD dwPort, DWORD dwFlags, XBOX_INPUT_CAPABILI
          return ERROR_DEVICE_NOT_CONNECTED;
      if (!g_pads[dwPort])
          return ERROR_DEVICE_NOT_CONNECTED;

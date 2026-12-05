@@ -86,6 +86,7 @@ static int stretch_now(void)
 }
 extern int ssx3_InGame(void);
 extern int ssx3_InGameMenuUp(void);
+extern int ssx3_SplitScreen(void);   /* co-op race: 2D stretched whole */
 extern float ssx3_Aspect(void);
 extern void ssx3_SetAspect(float a);
 extern int xbox_FramebufferClientSize(int *w, int *h);
@@ -2230,7 +2231,7 @@ static int be_draw(const Nv2aTarget *t, uint32_t prim, const Nv2aVshOutput *v, u
                 st.keep_edges = 2;
             st.clip2d = !offscreen && !st.keep_edges && n && v[0].pos[3] == 1.0f && ssx3_WidescreenNow();
             /* stretched frontend: every pass at full width, nothing squeezed */
-            if (!offscreen && stretch_now()) {
+            if (!offscreen && (stretch_now() || ssx3_SplitScreen())) {
                 st.keep_edges = 2;
                 st.clip2d = 0;
             }
@@ -2370,8 +2371,8 @@ static int be_draw_vsh_rows(const Nv2aTarget *t, uint32_t prim, const float *in,
         fill_state(t, &st);
         st.topology = topo;
         st.keep_edges = 1;              /* 2D here only with the HUD layout off */
-        if (!offscreen && stretch_now())
-            st.keep_edges = 2;          /* stretched frontend: full width */
+        if (!offscreen && (stretch_now() || ssx3_SplitScreen()))
+            st.keep_edges = 2;          /* stretched frontend / split screen: full width */
         if (s_gl_on < 0) s_gl_on = getenv("RECOMP_GLITCH_CATCH") != NULL;
         if (s_gl_on) gl_record(prim, n, NULL, offscreen, 1);
         bind_textures(&st);

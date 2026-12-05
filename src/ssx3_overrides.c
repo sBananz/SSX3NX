@@ -1331,6 +1331,37 @@ static void fps30_install_pacing(void)
         nv2a_flip_hook = flip_rate_hook;
 }
 
+/* Split screen (co-op races): the player count the race update sees
+ * (self+0x84 -> +0x10, as [FPS30] logs it), refreshed every race update.
+ * In widescreen each viewport's 2D (HUD, the per-view colour overlays) is
+ * half the screen wide, so vkr_backend.c took it for HUD pieces and squeezed
+ * it into the 4:3 middle, anchored to an edge: a quarter-wide band of the
+ * overlay straddled the split. With two or more players all 2D is stretched
+ * whole instead (keep_edges 2), like the stretched menus. */
+static volatile uint32_t s_race_players, s_race_players_t;
+int ssx3_SplitScreen(void)
+{
+    return s_race_players > 1u && GetTickCount() - s_race_players_t < 500u && ssx3_InGame();
+}
+
+static void split_players_note(uint32_t self)
+{
+    static uint32_t last = 0xFFFFFFFFu;
+    uint32_t players = 0;
+    if (self >= 0x10000u && MEM32(self + 0x84) >= 0x10000u)
+        players = MEM32(MEM32(self + 0x84) + 0x10);
+    if (players > 8u)
+        players = 0;                      /* not a count: ignore */
+    s_race_players = players;
+    s_race_players_t = GetTickCount();
+    if (players != last) {
+        fprintf(stderr, "[SPLIT] players %u%s\n", players,
+                players > 1u ? " -- split screen: 2D stretched whole" : "");
+        fflush(stderr);
+        last = players;
+    }
+}
+
 void sub_000CC8F0(void)
 {
     static int last = -1;
@@ -1345,6 +1376,7 @@ void sub_000CC8F0(void)
     ssx3_CamPreUpdate();                  /* the modern race camera: camera_mode.c */
     sub_000CC8F0_gen();
     ssx3_CamPostUpdate(self);
+    split_players_note(self);
     g_ssx3_prof_phase = 0;
     t1 = split_now();
     s_frame_upd_ms += (double)(t1 - t0) * 1000.0 / (double)s_split.freq;
